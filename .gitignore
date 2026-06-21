@@ -1,0 +1,35 @@
+# Data and patches
+data/
+checkpoints*/
+visualizations*/
+viz_output/
+
+# Experiment directories (not part of best pipeline)
+Centernet++/
+finetune_448/gfl_heads.py
+finetune_448/gfl_loss.py
+finetune_448/train_gfl.py
+finetune_448/wsi_evaluate_gfl.py
+finetune_448/fcos_heads.py
+finetune_448/fcos_loss.py
+finetune_448/fcos_dataset.py
+finetune_448/train_fcos.py
+finetune_448/wsi_evaluate_fcos.py
+train_gfl_224.py
+train_fcos_224.py
+inference.py
+stretch_embeddings.py
+
+# Logs and runtime
+*.log
+*.pt
+*.safetensors
+nohup.out
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+venv/
+.venv/
+*.egg-info/

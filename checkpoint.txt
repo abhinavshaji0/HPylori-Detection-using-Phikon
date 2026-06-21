@@ -1,0 +1,1399 @@
+================================================================================
+CHECKPOINT LOG — H. Pylori Detection Project (plipv3)
+================================================================================
+Format: [CHECKPOINT-N] Date | File | Change description
+To restore: revert the listed files to the state described at that checkpoint.
+================================================================================
+
+[CHECKPOINT-1] 2026-06-11 | INITIAL CREATION
+  Files created from scratch:
+  - requirements.txt        : Package dependencies (torch, transformers, albumentations, etc.)
+  - config.py               : All hyperparameters and paths (single source of truth)
+  - patch_extractor.py      : White-balance + YOLO parse + 224×224 sliding window +
+                              tissue/bacteria filter + 1:1 balance + save patches
+  - dataset.py              : HPyloriDataset — loads patches, renders Gaussian heatmaps,
+                              generates CenterNet targets (heatmap, size_map, offset_map,
+                              mask, sr_target); WeightedRandomSampler; splits: train/val
+  - model.py                : HpyloriDetector — PLIP backbone (frozen) + ViTDet FPN neck
+                              + DetHead + SizeHead + OffsetHead + SRHead
+  - loss.py                 : focal_loss + nwd_loss + masked_l1 + sr_loss + total_loss
+  - train.py                : Full training loop — AdamW, progressive backbone unfreezing,
+                              safetensors checkpointing, history.json
+  - evaluate.py             : mAP@NWD(0.50:0.95) and mAP@IoU=0.10 on test patches
+
+--------------------------------------------------------------------------------
+
+[CHECKPOINT-2] 2026-06-11 | CASCADE + INFERENCE PIPELINE
+  Files created:
+  - classifier.py           : HpyloriClassifier (ResNet-18, sigmoid) + extract_crop()
+                              (64×64, zero-padded) + classify_crops() batch inference
+  - train_classifier.py     : Collects TP/FP/FN crops from detector predictions,
+                              trains ResNet-18 with BCE + WeightedRandomSampler,
+                              saves checkpoints/classifier.safetensors
+  - inference.py            : Full whole-slide pipeline — white-balance → sliding-window
+                              detector → global coord conversion → global NMS (IoU=0.5)
+                              → ResNet-18 cascade (optional) → annotated output image
+
+  Files modified:
+  - dataset.py              : Added split="test" (all patches, no augmentation);
+                              removed unused imports (PATCHES_DIR, TEST_PATCHES_DIR,
+                              _is_train attribute)
+  - evaluate.py             : Fixed broken test-dataset loader (now uses split="test");
+                              added --cascade CLI flag; added _to_uint8() helper;
+                              removed unused HEATMAP_SIZE import
+
+--------------------------------------------------------------------------------
+
+[CHECKPOINT-3] 2026-06-11 | MINOR FIXES
+  Files modified:
+  - evaluate.py             : Fixed index typo in GT box recovery loop
+                              (off_np[0, gy, gy] → off_np[0, gy, gx])
+                              Removed unused HEATMAP_SIZE and added NORM_MEAN/NORM_STD
+                              imports for cascade denormalisation
+
+--------------------------------------------------------------------------------
+
+[CHECKPOINT-4] 2026-06-11 | BALANCING MOVED TO TRAINING TIME
+  Files modified:
+  - patch_extractor.py      : Removed balance_and_merge() function and all temp-dir
+                              logic (shutil, random, SEED imports removed).
+                              main() now extracts ALL patches directly to
+                              data/patches/images/ + data/patches/pascal/ with no
+                              subsampling. Prints positive/negative/total counts.
+                              Test patches similarly extracted without balancing.
+  Unchanged behaviour:
+  - dataset.py              : WeightedRandomSampler (make_sampler()) already weights
+                              pos and neg inversely by class frequency — training
+                              DataLoader receives a balanced stream automatically.
+                              Val and test splits see the full unbalanced distribution.
+
+--------------------------------------------------------------------------------
+
+[CHECKPOINT-5] 2026-06-11 | BUG FIX — FPN heatmap size mismatch (56 vs 28)
+  Root cause: PLIP uses ViT-B/32 (32×32 patches → 7×7 backbone grid), not
+              ViT-B/16 as assumed. Two ConvTranspose upsamples gave 7→14→28,
+              but dataset targets are 56×56 → RuntimeError shape mismatch.
+  Files modified:
+  - model.py                : FPNNeck now computes n_ups = log2(HEATMAP_SIZE /
+                              backbone_grid) at construction time, building the
+                              correct number of 2× ConvTranspose steps.
+                              HpyloriDetector reads vit_patch_size and image_size
+                              from backbone.config to derive backbone_grid, then
+                              passes it to FPNNeck. Works for any ViT variant.
+                              Added startup print showing detected patch_size,
+                              backbone_grid, and FPN steps.
+
+--------------------------------------------------------------------------------
+
+[CHECKPOINT-6] 2026-06-11 | BEST MODEL SELECTION → mAP@NWD
+  Files modified:
+  - train.py                : Replaced val_loss-based selection with mAP@NWD.
+                              Split _run_epoch into _train_epoch and _val_epoch.
+                              _val_epoch does a single forward pass that computes
+                              both val loss and collects pred/GT boxes, then
+                              evaluates mAP@NWD(0.50:0.95) — no second pass needed.
+                              best.safetensors saved when map_nwd > best_map
+                              (higher is better). map_nwd logged to history.json.
+                              Epoch print now shows mAP@NWD alongside losses.
+                              Imports decode_batch, nwd_score, evaluate_at_threshold
+                              from evaluate.py to avoid duplication.
+
+--------------------------------------------------------------------------------
+
+[CHECKPOINT-7] 2026-06-11 | RESUME + EARLY STOPPING + PROGRESS BAR
+  Files modified:
+  - train.py                : Three features added:
+    1. Resume: saves full training state (model + optimizer + epoch + best_map +
+               patience_counter + history) to checkpoints/resume.pt after every
+               epoch. On startup, if resume.pt exists, _load_resume() restores
+               all state. _build_optimizer() re-applies backbone unfreeze steps
+               up to the saved epoch before loading optimizer state dict.
+    2. Early stopping: patience = 20 epochs on mAP@NWD. patience_counter
+               increments each epoch with no improvement, resets on new best.
+               Training breaks when patience_counter >= EARLY_STOP_PATIENCE.
+    3. tqdm progress bar: inner batch loop wrapped in tqdm (leave=False so bar
+               clears after each epoch). Shows live batch loss via set_postfix().
+               Overhead is negligible compared to GPU compute.
+    Update:    Resume only activates with --resume flag (argparse). Raises
+               FileNotFoundError if --resume given but resume.pt is missing.
+    Bug fix:   Removed `not RESUME_PATH.exists()` guard on unfreeze condition —
+               future unfreeze epochs (25, 40) must still fire during resumed
+               runs. unfreeze_layers() safely returns [] for already-unfrozen
+               params, so no duplicate param groups are added.
+
+--------------------------------------------------------------------------------
+
+[CHECKPOINT-8] 2026-06-11 | BUG FIX — np.trapz removed in NumPy 2.0
+  Files modified:
+  - evaluate.py             : np.trapz → np.trapezoid (removed in NumPy 2.0).
+                              Also removed unused `Path` import.
+
+--------------------------------------------------------------------------------
+
+[CHECKPOINT-9] 2026-06-11 | LAMBDA_NWD 1.0 → 2.0
+  Motivation: epochs 10-19 showed mAP@NWD declining (0.0264 → 0.0201) while
+              train loss kept dropping. det loss dominates at ~82% of the total
+              signal; NWD was only ~9%, so the model optimised background
+              suppression but not box localisation quality.
+  Files modified:
+  - config.py               : LAMBDA_NWD = 1.0 → 2.0
+  How to apply: restart with python train.py --resume
+
+--------------------------------------------------------------------------------
+
+[CHECKPOINT-10] 2026-06-12 | OVERFITTING FIX — SR disabled + bbox-aware augmentation
+
+  Motivation: Epochs 36-41 showed train=2.11 vs val=4.18 (massive gap) with
+              mAP@NWD stagnating at 0.02-0.025. Two root causes identified:
+
+  Bug 1 (critical): Spatial augmentations (HFlip, VFlip, RandomRotate90) were
+    applied to the image but NOT to bounding boxes. CenterNet targets were
+    generated from the pre-flip original boxes → mismatched supervision.
+    Example: a bacterium at x=50 gets flipped to x=174 in the image, but
+    heatmap still has a peak at x=12 (50/4). Model was trained against
+    systematically wrong labels.
+
+  Bug 2: SR auxiliary (LAMBDA_SR=0.1) forced the backbone to reconstruct
+    training patch pixel statistics. This made the feature representation
+    overfit to the training distribution. SR val loss was increasing while
+    train SR loss fell — clear sign of memorization.
+
+  Files modified:
+  - config.py    : LAMBDA_SR = 0.1 → 0.0 (SR gradient zeroed out)
+  - dataset.py   : Switched to two separate augmentation pipelines:
+                     train: A.Compose with BboxParams(format='pascal_voc') so
+                       HorizontalFlip / VerticalFlip / RandomRotate90 properly
+                       transform bounding boxes alongside the image.
+                       Added GaussNoise(std_range=(0.01,0.05), p=0.35) and
+                       GaussianBlur(blur_limit=(3,5), p=0.2) for regularization.
+                       ColorJitter strength raised: brightness/contrast/saturation
+                       0.2→0.3, hue 0.1→0.05, p 0.7→0.8.
+                     val/test: unchanged (Normalize + ToTensorV2, no spatial aug).
+                   Added self.is_train flag; removed unused weights[] list init.
+                   __getitem__ now converts boxes to pascal_voc before aug and
+                   back to (cx,cy,w,h) after aug for training samples.
+
+  How to apply: Start fresh — do NOT use --resume (resume.pt encodes the
+    overfit model state). Run: python train.py
+    The previous best.safetensors (0.0264 mAP@NWD, epoch 10) is preserved.
+
+--------------------------------------------------------------------------------
+
+[CHECKPOINT-11] 2026-06-12 | OVERFITTING FIX v2 — LR schedule, dropout, regularisation
+
+  Motivation: Despite bbox-aware aug fix (CHECKPOINT-10), epochs 1-41 still
+              showed severe overfitting: train=2.11 vs val=4.18 (gap=+2.07).
+              Best mAP@NWD was only 0.0317 (epoch 21), declining after.
+              Progressive backbone unfreezing at epochs 10/25/40 caused val loss
+              jumps each time — unfrozen layers destroyed pretrained PLIP features
+              under a fixed learning rate.
+
+  Root causes addressed:
+    1. No LR decay: constant 1e-4 (head) and 5e-6 (backbone) meant newly
+       unfrozen backbone layers received the same LR throughout, overwriting
+       pretrained representations.
+    2. Zero regularisation in heads: Conv→BN→ReLU stacks with no dropout.
+    3. Too aggressive unfreezing: 6 ViT layers (10-11, 8-9, 6-7) opened by
+       epoch 40 — too many parameters for ~90K patches.
+    4. Weak augmentation: no scale variation or cutout/dropout-style occlusion.
+    5. Weak weight decay: 1e-2 insufficient for a fine-tuning regime.
+
+  Files modified:
+  - train.py     : Added CosineAnnealingLR scheduler (LR_HEAD → 1e-6 over
+                   EPOCHS). Scheduler state saved/loaded in resume.pt for
+                   seamless resume. Epoch log now prints current LR.
+  - model.py     : Added nn.Dropout2d(0.1) before the final Conv2d in DetHead,
+                   SizeHead, and OffsetHead.
+  - config.py    : LR_BACKBONE = 5e-6 → 2e-6 (gentler backbone fine-tuning).
+                   WEIGHT_DECAY = 1e-2 → 5e-2 (stronger L2 regularisation).
+                   UNFREEZE_SCHEDULE: epochs 10/25/40 → 20/50; removed layers
+                   6-7 entirely (too many params for this dataset size).
+  - dataset.py   : Added A.RandomResizedCrop(scale=(0.8,1.0), p=0.3) for
+                   scale variation. Added A.CoarseDropout(1-3 holes, 16-32px,
+                   p=0.3) for cutout-style occlusion robustness.
+
+  How to apply: Start fresh — do NOT use --resume (new model architecture with
+    Dropout2d means state_dict keys differ). Run: python train.py
+
+--------------------------------------------------------------------------------
+
+[CHECKPOINT-12] 2026-06-12 | DUAL-BACKBONE YOLO-NWD MODEL (dual/ directory)
+
+  New architecture built from scratch in plipv3/dual/ (isolated from the
+  ongoing CenterNet training in the parent directory).
+
+  Files created:
+  - dual/__init__.py         : Package marker
+  - dual/config.py           : New hyperparameters — PATCH_SIZE=640, BATCH=2,
+                               ACCUM_STEPS=16 (effective batch=32), LR_HEAD=1e-4,
+                               LR_CONVNEXT=1e-5, LR_PLIP=5e-6. TAL_TOPK=13,
+                               NWD_C=12.8, VFL_ALPHA=0.75/GAMMA=2.0.
+                               PLIP frozen 15 epochs; UNFREEZE_SCHEDULE epochs
+                               15/30/50. Checkpoints in checkpoints_dual/.
+  - dual/patch_extractor.py  : Same sliding-window logic but 640×640 patches,
+                               stride=512. Outputs data/patches_640/ and
+                               data/test_patches_640/.
+  - dual/model.py            : DualBackboneDetector:
+                                 PLIPBackbone — PLIP ViT-B/32 with position
+                                   embedding bicubic resize 7×7→20×20 for
+                                   640×640 input. SDPA (FlashAttention-2 auto-
+                                   routing on H200). Gradient checkpointing
+                                   optional (--checkpoint flag).
+                                 ConvNeXtBackbone — torchvision ConvNeXt-Tiny
+                                   (ImageNet1K), C2/C3/C4 at 160/80/40.
+                                 FPN — ProjectNorm + CrossModalFusion:
+                                   P5(20)=Project(PLIP) →
+                                   P4(40)=Fuse(C4,up(P5)) →
+                                   P3(80)=Fuse(C3,up(P4)) →
+                                   P2(160)=Fuse(C2,up(P3))
+                                 YOLOHead (P2+P3) — 2×(3×3 GN GELU) + 1×1
+                                   outputs cls(B,1,H,W) + reg(B,4,H,W)
+                                   where reg = (δcx, δcy, w, h).
+                                 AuxHead (P5) — AvgPool→FC→sigmoid, patch
+                                   binary label (has bacteria?).
+                               Bug fixed: CLIPVisionEmbeddings caches
+                               image_size at init; must set both
+                               vit.config.image_size AND
+                               vit.embeddings.image_size = 640.
+  - dual/dataset.py          : DualDataset — bbox-aware augmentation,
+                               geometry-based NWD-TAL target assignment per
+                               scale (P2/P3). Returns 10-tuple including
+                               cls/off/wh/mask for each scale + aux_label.
+                               WeightedRandomSampler for pos/neg balance.
+  - dual/loss.py             : vfl_loss (VariFocal, static q=cls_target),
+                               nwd_reg_loss (NWD on decoded absolute boxes),
+                               aux_bce_loss, total_loss.
+  - dual/train.py            : bf16 autocast (no GradScaler), gradient
+                               accumulation every ACCUM_STEPS steps, tqdm
+                               progress bar, progressive PLIP unfreezing,
+                               --resume and --checkpoint flags, early stopping
+                               patience=20 on mAP@NWD.
+  - dual/evaluate.py         : YOLO decoder for P2+P3, greedy NMS, mAP@NWD
+                               (0.50:0.95) and mAP@IoU=0.10.
+
+  Smoke test (batch=1, 640×640):
+    cls_p2=(1,1,160,160) reg_p2=(1,4,160,160)
+    cls_p3=(1,1,80,80)   reg_p3=(1,4,80,80)   aux=(1,1)
+    PLIP=87.7M  ConvNeXt=12.3M  FPN+heads=5.5M  PASSED ✓
+
+  How to run (after current CenterNet training finishes):
+    1. python -m dual.patch_extractor          # extract 640×640 patches
+    2. python -m dual.train                    # fresh training
+       python -m dual.train --resume           # resume
+       python -m dual.train --checkpoint       # with PLIP grad checkpointing
+    3. python -m dual.evaluate                 # test set evaluation
+
+--------------------------------------------------------------------------------
+
+[CHECKPOINT-13] 2026-06-12 | BUG FIX — BCE autocast error in dual training
+
+  Root cause: F.binary_cross_entropy() is unsafe inside torch.amp.autocast
+    ("cuda", dtype=torch.bfloat16). The function receives bf16 tensors but
+    expects float32, raising:
+      RuntimeError: torch.nn.functional.binary_cross_entropy and
+      torch.nn.BCELoss are unsafe to autocast.
+
+  Files modified:
+  - dual/model.py  : Removed sigmoid from AuxHead.forward() — now returns
+                     raw logits instead of probabilities.
+  - dual/loss.py   : aux_bce_loss() changed from
+                       F.binary_cross_entropy(pred, target)
+                     to
+                       F.binary_cross_entropy_with_logits(pred, target)
+                     which fuses sigmoid + BCE and is autocast-safe.
+
+--------------------------------------------------------------------------------
+
+[CHECKPOINT-14] 2026-06-12 | METRIC CHANGE — mAP@NWD(0.50:0.95) → (0.50:0.70)
+
+  Motivation: mAP averaged over thresholds 0.50–0.95 requires near-perfect
+    box alignment at the 0.95 end. H. pylori bacteria are tiny objects with
+    noisy annotations; the annotation ceiling makes 0.95-threshold performance
+    essentially zero regardless of model quality. The 0.50:0.70 range better
+    reflects practically useful localisation accuracy for this task.
+
+  Files modified:
+  - dual/train.py    : NWD_THRESHOLDS arange upper bound 1.00 → 0.75
+                       (gives [0.50, 0.55, 0.60, 0.65, 0.70], 5 thresholds)
+  - dual/evaluate.py : Same change + updated docstring from (0.50:0.95)
+                       to (0.50:0.70).
+
+  Takes effect from the next epoch — no restart needed.
+
+--------------------------------------------------------------------------------
+
+[CHECKPOINT-15] 2026-06-12 | STRUCTURAL OVERHAUL — phikon-v2 + LoRA + Lateral FPN + NWD_C
+
+  Motivation: Four structural bottlenecks in the PLIP ViT-B/32 design were
+    capping the mAP ceiling regardless of regularisation or LR tuning:
+    1. 7×7 spatial collapse (32px patches crush bacteria)
+    2. Fake FPN (single-depth upsample, no lateral skip connections)
+    3. Frozen lower layers (LoRA bypasses this without overfitting risk)
+    4. NWD_C=12.8 miscalibrated vs actual avg box size of 22.9px
+
+  Files modified:
+  - config.py  : PLIP_MODEL_ID "vinid/plip" → "owkin/phikon-v2"
+                 NORM_MEAN/STD → ImageNet [0.485,0.456,0.406] / [0.229,0.224,0.225]
+                 NWD_C 12.8 → 23 (calibrated to avg GT box: w=22.96, h=22.88 px)
+                 LORA_RANK=8, LORA_ALPHA=16.0 (new)
+                 UNFREEZE_SCHEDULE = {} (empty — LoRA replaces progressive unfreezing)
+
+  - model.py   : Full rewrite. Key changes:
+                   - Backbone: AutoModel.from_pretrained("owkin/phikon-v2")
+                     Actual arch: ViT-L/16 via DINOv2 (24 layers, grid=14×14, 304M params)
+                   - LoRALinear: wraps frozen nn.Linear, rank-8, alpha=16,
+                     lora_B zero-init so initial output = pretrained weight.
+                   - _inject_lora(): replaces Q and V in all 24 encoder layers
+                     with LoRALinear. Returns 786,432 trainable params (0.26%).
+                   - LateralFPN: extracts hidden_states at indices
+                     [n//4, n//2, 3n//4, -2] = [6,12,18,-2] for 24 layers.
+                     Each projected 1024→256 with 1×1 conv + BN, summed, then
+                     2× ConvTranspose2d upsamples 14→28→56.
+                   - unfreeze_layers() is a no-op (LoRA replaces it).
+                   - lora_params() returns list of LoRA A/B tensors.
+
+  - train.py   : _build_optimizer() now builds two param groups from epoch 1:
+                   Group 1: head_params() at LR_HEAD (neck + 4 heads)
+                   Group 2: lora_params() at LR_BACKBONE (LoRA adapters)
+                 No progressive unfreezing logic fires (UNFREEZE_SCHEDULE={}).
+
+  Smoke test (batch=2, 224×224, cuda):
+    heatmap=(2,1,56,56)  size=(2,2,56,56)  offset=(2,2,56,56)  sr=(2,3,56,56)
+    Backbone=304,138,240 (frozen)  LoRA=786,432  Head=4,381,384  PASSED ✓
+
+  How to run: python train.py   (do NOT use --resume — new architecture)
+
+--------------------------------------------------------------------------------
+
+[CHECKPOINT-16] 2026-06-13 | CENTERNET HEAD TUNING FOR PHIKON-V2
+
+  Motivation: phikon-v2 provides significantly sharper spatial features than
+    PLIP (14×14 vs 7×7 native grid). The CenterNet head parameters were
+    calibrated for the blurrier PLIP backbone and needed tightening.
+
+  Changes:
+    1. SIGMA 1.0 → 0.7 (Gaussian heatmap radius)
+       Wider Gaussians caused adjacent bacteria to merge into a single blob.
+       0.7 forces the network to pinpoint exact centers.
+
+    2. FOCAL_BETA 4 → 6 (focal loss off-center penalty exponent)
+       Higher β steepens the forgiveness curve around the Gaussian tail,
+       forcing phikon features to align with the absolute center pixel.
+
+    3. NMS_KERNEL 3 → 2 (MaxPool NMS kernel)
+       3×3 kernel covers 12px at stride-4 — suppresses bacteria in clusters
+       closer than 12px. 2×2 covers 8px, preserving more detections.
+       Even kernel requires asymmetric pre-padding (p, p-1) to preserve
+       spatial size; implemented in both evaluate.py and inference.py.
+
+  Files modified:
+  - config.py    : SIGMA=0.7, FOCAL_BETA=6, NMS_KERNEL=2 (new)
+  - evaluate.py  : _maxpool_nms() updated for even-kernel asymmetric padding;
+                   imports NMS_KERNEL from config
+  - inference.py : Same _maxpool_nms() fix; imports NMS_KERNEL from config
+
+  Note: These changes affect target generation (SIGMA) and inference decoding.
+    Training must be restarted from scratch (not --resume) for SIGMA change
+    to take effect in dataset target rendering.
+
+--------------------------------------------------------------------------------
+
+[CHECKPOINT-17] 2026-06-13 | DUAL MODEL REDESIGN — Phikon-v2 + ConvNeXt-V2 + CenterNet-NWD
+
+  Motivation: Previous dual model used a YOLO head on top of a custom neck.
+    New architecture replaces YOLO with a CenterNet-NWD head matching the
+    single-backbone pipeline, and fuses the two backbones via cross-attention
+    instead of feature concatenation.
+
+  New Architecture:
+    PhikonBackbone   : owkin/phikon-v2 (ViT-L/16, 24 layers, 1024-dim)
+                       Pos embeddings bicubic-resized 14×14 → 28×28 for 448px input.
+                       All weights frozen; LoRA rank-8 on Q/V across all 24 layers.
+                       Output: (B, 1024, 28, 28)
+    ConvNeXtV2       : facebook/convnextv2-tiny-22k-384 (GRN blocks, fine-tuned)
+                       P2: (B, 96, 112, 112)  stride-4 — boundary edges
+                       P3: (B, 192, 56, 56)   stride-8 — structural context
+    CrossAttnFusion  : P3 (Query) × Phikon (Key/Value) — SDPA (FlashAttention-2)
+                       Output: (B, 256, 56, 56) with residual + LayerNorm
+    UpfuseP2         : 2× ConvTranspose 56→112 + depthwise-sep fusion with P2
+                       Output: (B, 256, 112, 112)
+    CenterNet heads  : DetHead (heatmap), SizeHead (w,h), OffsetHead (δx,δy)
+
+  Key Config:
+    PATCH_SIZE=448, STRIDE=358, HEATMAP_SIZE=112, DOWNSAMPLE=4
+    SIGMA=0.5, FOCAL_BETA=6, NWD_C=23, NMS_KERNEL=2
+    BATCH=2, ACCUM_STEPS=8 (effective batch=16)
+    LR_HEAD=1e-4, LR_CONVNEXT=1e-5, LR_LORA=5e-6
+    Early stopping patience=20 on val mAP@NWD(0.50:0.70)
+
+  Files rewritten (dual/ directory):
+  - dual/config.py          : All new hyperparameters (CenterNet + dual backbones)
+  - dual/model.py           : LoRALinear, PhikonBackbone, ConvNeXtV2Backbone,
+                              CrossAttentionFusion, UpfuseP2, 3 CenterNet heads,
+                              DualBackboneDetector
+  - dual/patch_extractor.py : 448×448 patches to dual/data/patches_448/
+  - dual/dataset.py         : 5-tuple CenterNet targets; CoarseDropout 32-64px
+  - dual/loss.py            : focal_loss + nwd_loss (NWD_C=23) + offset_loss
+  - dual/train.py           : bf16 autocast, grad accum 8, 3 param groups,
+                              CosineAnnealingLR, early stopping, resume support
+  - dual/evaluate.py        : CenterNet decoder + 2×2 MaxPool NMS +
+                              mAP@NWD(0.50:0.70) + mAP@IoU=0.10
+
+--------------------------------------------------------------------------------
+
+[CHECKPOINT-18] 2026-06-13 | REGRESSION FIX — revert SIGMA + FOCAL_BETA, fix NWD thresholds
+
+  Root cause: CHECKPOINT-16 changes caused mAP to drop from 0.2706 (epoch 11) to ~0.22
+    (epoch 28). SIGMA=0.7 at HEATMAP_SIZE=56 creates a near-delta-function target —
+    1-hop neighbors get Gaussian value ≈0.36, and with FOCAL_BETA=6 the focal weight
+    (1−0.36)^6 = 0.069 actively penalises activation near the GT center. This collapses
+    recall and prevents the neck from learning a stable peak response.
+
+  Also: NWD_THRESHOLDS in root train.py was still 0.50:0.95 (10 thresholds), not
+    updated by CHECKPOINT-14 which only fixed dual/train.py.
+
+  Changes:
+    SIGMA 0.7 → 1.0       : broader Gaussian gives gradient signal in 3×3 neighbourhood
+    FOCAL_BETA 6 → 4      : reverted; β=6 + σ=0.7 was the destructive combination
+    NWD_THRESHOLDS         : 0.50:0.95 → 0.50:0.70 in train.py (matches dual/train.py)
+    _build_optimizer()     : removed unused `unfrozen_up_to_epoch` parameter + call sites
+
+  Note: SIGMA change requires fresh training start (targets are rendered at dataset init).
+    Cannot resume from epoch 28 checkpoint — restart with python train.py.
+
+  Files modified:
+  - config.py  : SIGMA=1.0, FOCAL_BETA=4
+  - train.py   : NWD_THRESHOLDS to 0.50:0.70; removed unused unfrozen_up_to_epoch param
+
+--------------------------------------------------------------------------------
+
+[CHECKPOINT-19] 2026-06-13 | CASCADE CENTERNET — new architecture replacing dual backbone
+
+  Motivation: Dual-backbone pipeline (Phikon-v2 + ConvNeXt-V2) at 448×448 was too
+    slow to iterate on. Replaced with a cascade approach on the single backbone
+    (Phikon-v2 ViT-L/16 at 224×224) that achieves precise localisation via a
+    two-stage design: Stage 1 coarse heatmap → Stage 2 MLP refiner at peak coords.
+
+  New Architecture:
+    Backbone  : owkin/phikon-v2 (ViT-L/16, 24 layers, 14×14 grid at 224px)
+    LoRA      : rank-16, alpha=32 on Q, V, MLP-fc1 (layer.intermediate.dense)
+                and MLP-fc2 (layer.output.dense) in all 24 layers. ~5.5M params.
+                ("thick" LoRA — was rank-8 Q/V only at 786K params)
+    Neck      : LateralFPN — hidden states at [6,12,18,22], projected 1024→256,
+                summed, 14→28→56 via 2× ConvTranspose, smooth 3×3 conv.
+    Stage 1   : DetHead → sigmoid heatmap [B, 1, 56, 56]
+    Bridge    : Bilinear grid_sample at N peak/GT coords → [N, 256] features
+    Stage 2   : S2SizeHead (MLP, softplus) → [N, 2] (w, h)
+                S2OffHead  (MLP, linear)   → [N, 2] (δx, δy) pixel correction
+
+  Two-phase training:
+    Phase 1 (epoch ≤ CASCADE_WARMUP=15): Stage 2 sampled at GT grid cells +
+      Gaussian noise (std=0.5 cells). Stage 2 learns to regress from near-GT anchors.
+    Phase 2 (epoch > CASCADE_WARMUP): Stage 2 sampled at the nearest Stage 1
+      predicted peak. Objects with no peak within CASCADE_MATCH_RADIUS=2.0 cells
+      are skipped for Stage 2 (Stage 1 supervision still applies).
+
+  Loss:
+    Stage 1: CenterNet focal loss (SIGMA=1.0, FOCAL_ALPHA=2, FOCAL_BETA=4)
+    Stage 2: NWD(C=23) + L1 offset loss (point-based, not dense-map)
+    Total  : L_det + 2.0 × L_NWD + 1.0 × L_off
+
+  Training:
+    Grad accum ×8, bf16 autocast, CosineAnnealingLR(T_max=100, eta_min=1e-6)
+    Early stopping patience=20 on val mAP@NWD(0.50:0.70)
+
+  Config changes:
+    LORA_RANK  : 8  → 16
+    LORA_ALPHA : 16.0 → 32.0
+    New keys:
+      CASCADE_WARMUP       = 15
+      CASCADE_TOP_K        = 100
+      CASCADE_NOISE_STD    = 0.5
+      CASCADE_MATCH_RADIUS = 2.0
+
+  Files rewritten (root directory):
+  - config.py    : LORA_RANK/ALPHA updated; 4 CASCADE_ keys added
+  - model.py     : _inject_lora() expanded to fc1/fc2; SizeHead/OffsetHead/SRHead
+                   removed; S2Head (MLP) added; _sample_fpn_features(); forward()
+                   returns (heatmap, fpn_feat); new refine() method; head_params()
+                   covers neck + det_head + s2_size_head + s2_off_head
+  - loss.py      : Old dense-map nwd_loss/masked_l1/sr_loss removed; s2_loss()
+                   added (point-based NWD + offset L1); total_loss signature changed
+  - train.py     : _build_s2_samples_phase1/_phase2() helpers; bf16 autocast;
+                   phase 1/2 switching per epoch; grad accum ×8; imports decode_cascade
+  - evaluate.py  : decode_cascade() added (Stage 1 NMS → Stage 2 refine);
+                   removed old decode_batch (dense size/offset maps no longer exist)
+
+  How to run: python train.py   (do NOT use --resume — new architecture)
+
+--------------------------------------------------------------------------------
+
+[CHECKPOINT-20] 2026-06-13 | CASCADE CENTERNET moved to dual/ — root reverted to CHECKPOINT-18
+
+  The cascade architecture (CHECKPOINT-19) was written into the wrong location.
+  Root files were reverted; cascade now lives exclusively in dual/.
+
+  Root files reverted to CHECKPOINT-18 state:
+  - config.py    : LORA_RANK=8, LORA_ALPHA=16.0; CASCADE_ keys removed
+  - model.py     : Q/V LoRA only; SizeHead + OffsetHead + SRHead restored;
+                   forward() returns 4-tuple (heatmap, size, offset, sr_out)
+  - loss.py      : dense-map nwd_loss, masked_l1, sr_loss, total_loss restored
+  - train.py     : original single-backbone loop; decode_batch from evaluate;
+                   no bf16, no grad accum
+  - evaluate.py  : decode_batch (dense-map); --cascade flag; np.trapezoid;
+                   NWD_C from config; thresholds 0.50:0.70
+
+  dual/ files rewritten with cascade CenterNet (replacing dual backbone):
+  - dual/config.py    : 224×224 patches; LORA_RANK=16; CASCADE_ keys;
+                        PATCHES_DIR → root data/patches/ (reuse existing 90K patches)
+  - dual/model.py     : thick LoRA (Q,V,fc1,fc2); S2Head; forward→(hm,fpn);
+                        refine() method; no SizeHead/OffsetHead/SRHead
+  - dual/loss.py      : s2_loss() point-based NWD+L1; focal_loss; total_loss
+  - dual/train.py     : Phase 1/2 sample builders; bf16 autocast; grad accum ×8;
+                        CascadeDataset; 5-tuple batch unpack (no sr_target)
+  - dual/evaluate.py  : decode_cascade(); nwd_score; evaluate_at_threshold;
+                        CascadeDataset; 5-tuple batch unpack
+  - dual/dataset.py   : CascadeDataset (renamed from DualDataset); 224×224 patches;
+                        56×56 heatmaps; CoarseDropout 16-32px (was 32-64px);
+                        5-tuple return (no sr_target)
+
+  How to run cascade training:
+    python -m dual.train
+    python -m dual.train --resume
+
+  Root single-backbone training unchanged:
+    python train.py
+    python train.py --resume
+
+--------------------------------------------------------------------------------
+
+[CHECKPOINT-21] 2026-06-13 | FIX NaN LOSSES — bf16 focal_loss boundary issue
+
+  Problem: Epoch 1 produced train=nan val=nan mAP@NWD=0.5000 (no detections).
+    Root cause: In bf16, 1 - 1e-6 rounds back to 1.0 (7-bit mantissa, granularity
+    near 1.0 is ~0.0078). So pred.clamp(EPS, 1-EPS) does NOT prevent pred=1.0.
+    log(1-pred) = log(0) = -inf. At GT peak cells, (1-peak_mask)=0, so the
+    neg_loss term computes 0 * (-inf) = NaN (IEEE 754 indeterminate form).
+    This propagated to all loss components, and NaN heatmap caused AP=0.5
+    (no predictions → trapezoid integral of [(0,1),(1,0)] = 0.5).
+
+  Fixes:
+    1. dual/loss.py — focal_loss(): cast pred to float32 before clamp:
+         pred = pred.float().clamp(EPS, 1 - EPS)
+       In float32, 1-1e-6 = 0.999999 is representable, so clamp actually works.
+
+    2. dual/train.py — _train_epoch(): moved total_loss() call outside the
+       autocast block. Backbone forward runs in bf16 (speed), loss computation
+       runs in float32 (stability). heatmap.float() ensures float32 input.
+
+    3. dual/train.py — _val_epoch(): same fix; loss computed outside autocast.
+
+  The backbone bf16 autocast is preserved for speed; only the loss computation
+  is promoted to float32. Gradients flow back through heatmap.float() as bf16.
+
+  Files modified:
+  - dual/loss.py   : focal_loss() casts pred to float32 before clamp
+  - dual/train.py  : loss computation moved outside autocast in both train/val
+
+--------------------------------------------------------------------------------
+
+[CHECKPOINT-22] 2026-06-13 | FIX dtype mismatches — grid_sample + S2Head Linear
+
+  Two additional dtype errors surfaced after CHECKPOINT-21:
+
+  1. grid_sample bf16/float32 mismatch (dual/model.py _sample_fpn_features):
+     feat_exp is bf16 (from autocast fpn_feat) but grid was float32.
+     Fix: .to(fpn_feat.dtype) on the grid tensor.
+
+  2. S2Head Linear bf16/float32 mismatch (dual/evaluate.py decode_cascade):
+     decode_cascade() is called outside the autocast block in _val_epoch, so
+     autocast no longer promotes Linear weights. fpn_feat passed in is still
+     bf16 from the autocast forward pass → S2Head gets bf16 input but float32
+     weights → RuntimeError.
+     Fix: model.refine(fpn_feat.float(), sample_info) inside decode_cascade.
+
+  Files modified:
+  - dual/model.py    : grid cast to fpn_feat.dtype in _sample_fpn_features
+  - dual/evaluate.py : fpn_feat.float() before model.refine in decode_cascade
+
+--------------------------------------------------------------------------------
+
+[CHECKPOINT-23] 2026-06-13 | FIX bf16 numpy conversion in Phase 2 sample builder
+
+  Crash at epoch 16 (first Phase 2 epoch, epoch > CASCADE_WARMUP=15):
+    TypeError: Got unsupported ScalarType BFloat16
+    at heatmap.detach().cpu().numpy() in _build_s2_samples_phase2()
+
+  numpy does not support bf16. heatmap is bf16 inside the autocast block.
+  Fix: cast to float32 before numpy conversion.
+
+  File modified:
+  - dual/train.py : heatmap.detach().float().cpu().numpy() in _build_s2_samples_phase2
+
+  Training resumed from epoch 15 checkpoint (mAP@NWD=0.4032).
+
+--------------------------------------------------------------------------------
+
+[CHECKPOINT-24] 2026-06-14 | ACCURACY OPTIMISATIONS — thick LoRA, dynamic Gaussian, copy-paste, TTA
+
+  Five improvements from phikon_accuracy_optimizations.md applied to the root
+  single-backbone model. These work together to close the ceiling on mAP@NWD.
+
+  1. Thick LoRA: Q, K, V, out-proj, fc1, fc2 × 24 layers (was Q/V only)
+     LoRA rank: 8 → 16, alpha: 16 → 32. Trainable params: ~786K → ~7.1M (2.3%).
+     Motivation: prior Q/V-only LoRA (0.26%) under-adapts phikon features to the
+     H&E domain; expanding to all 6 attention/MLP projections gives the adapter
+     enough capacity to reweight the full residual stream.
+
+  2. Dynamic Gaussian radius (CornerNet formula, replaces fixed SIGMA)
+     gaussian_radius(h, w, min_overlap=0.7) → integer radius r such that any
+     point within r of the GT centre has IoU ≥ 0.7 with the GT box.
+     sigma = max(r, 1) / 3.0 (6-sigma convention).
+     Replaces SIGMA=1.0 constant with per-box radius that scales with object size.
+     SIGMA config key removed; MIN_GAUSSIAN_OVERLAP=0.7 added.
+
+  3. Copy-paste augmentation on negative patches (COPY_PASTE_PROB=0.5)
+     Randomly pastes 1-3 bacteria crops (sourced from positive patches in
+     self.pos_samples) onto negative patches before augmentation. Increases
+     effective bacterium density and teaches the model context invariance.
+     _extract_crop() helper added at module level; _copy_paste() method and
+     self.pos_samples index added to HPyloriDataset.
+
+  4. Test-Time Augmentation (--tta flag in evaluate.py)
+     Averages heatmaps from 3 forward passes (original, h-flip, v-flip) before
+     NMS. Size/offset maps taken from the original non-flipped pass.
+     Reduces high-frequency prediction noise at object boundaries.
+     Usage: python evaluate.py --tta   (can combine with --cascade)
+
+  IMPORTANT: checkpoints/resume.pt (epoch 34, mAP@NWD=0.3508) is incompatible
+    with the new thick LoRA architecture. _inject_lora() now wraps 6 projections
+    per layer instead of 2; the state_dict has new keys for K, out-proj, fc1, fc2
+    adapters. Do NOT use --resume. Run: python train.py
+
+  Files modified:
+  - config.py    : LORA_RANK 8→16, LORA_ALPHA 16→32; SIGMA removed;
+                   MIN_GAUSSIAN_OVERLAP=0.7 added; COPY_PASTE_PROB=0.5 added
+  - model.py     : _inject_lora() expanded to Q, K, V, out-proj, fc1, fc2;
+                   docstring + print updated; SizeHead/OffsetHead/SRHead retained
+  - dataset.py   : gaussian_radius() function added (CornerNet 3-case formula);
+                   _render_gaussian() takes radius: int instead of sigma: float;
+                   _extract_crop() module-level helper added;
+                   _make_targets() uses per-box radius via gaussian_radius();
+                   HPyloriDataset.__init__ adds self.pos_samples index;
+                   HPyloriDataset._copy_paste() method added;
+                   __getitem__: calls _copy_paste() on negative training patches
+  - evaluate.py  : --tta flag added; h-flip + v-flip heatmap averaging before NMS;
+                   label string extended for combined (--cascade + --tta) output
+
+--------------------------------------------------------------------------------
+
+[CHECKPOINT-25] 2026-06-14 | FIX — evaluate.py architecture auto-detection for old checkpoints
+
+  Problem: evaluate.py failed to load best.safetensors (rank-8, Q/V-only LoRA)
+    after model.py was updated to thick LoRA (rank-16, Q/K/V/O/fc1/fc2).
+    RuntimeError: missing keys (key/dense/fc1/fc2 lora_A/B), size mismatch on
+    Q/V (8 vs 16).
+
+  Fix: Two-part change:
+    1. model.py — _inject_lora() now accepts thick: bool = True.
+       thick=False builds the legacy Q/V-only adapter for backward compatibility.
+       HpyloriDetector.__init__ now accepts lora_rank=None and lora_thick=True;
+       lora_rank overrides LORA_RANK from config when set.
+
+    2. evaluate.py — _detect_ckpt_arch() inspects the safetensors file before
+       building the model. Detects rank from query.lora_A.shape[0] and thick/thin
+       from presence of key.lora_A. Passes the detected values to HpyloriDetector.
+       Works transparently for both old (rank-8 Q/V) and new (rank-16 thick) ckpts.
+
+  Files modified:
+  - model.py     : _inject_lora() + thick param; HpyloriDetector(lora_rank, lora_thick)
+  - evaluate.py  : _detect_ckpt_arch() helper; main() uses it before model init
+
+--------------------------------------------------------------------------------
+
+[CHECKPOINT-26] 2026-06-14 | Slide-level val split + classifier TTA
+
+  1. Slide-level val split (dataset.py)
+     Problem: patch-level shuffle allowed patches from the same slide to appear
+       in both train and val. Val mAP (0.4358) was ~37% higher than test mAP
+       (0.2733) because the model memorised per-slide staining/texture features.
+     Fix: extract slide ID from each patch stem by stripping the _y{row}_x{col}
+       suffix (stems follow {slide_name}_y{row}_x{col}). Shuffle the 2305 unique
+       slide IDs, take last 10% (≈231 slides) as val. All patches from a val
+       slide go to val; no patch from a val slide can appear in training.
+     Effect: val mAP will now be a honest estimate of cross-slide generalisation.
+
+  2. Classifier TTA (classifier.py + evaluate.py)
+     classify_crops() now accepts tta: bool = False. When True, averages
+       probabilities from original, h-flip (dims=[3]), and v-flip (dims=[2])
+       crops before applying the threshold. Reduces noisy boundary-crop scores.
+     evaluate.py passes tta=args.tta into classify_crops, so --tta applies
+       to both the detector heatmap and the classifier crops simultaneously.
+
+  Files modified:
+  - dataset.py    : slide-level split (rsplit "_y" to extract slide ID)
+  - classifier.py : classify_crops() + tta kwarg
+  - evaluate.py   : classify_crops call passes tta=args.tta
+
+--------------------------------------------------------------------------------
+
+[CHECKPOINT-27] 2026-06-14 | DUAL CASCADE OPTIMISATIONS — thick LoRA, dynamic Gaussian, copy-paste
+
+  Three improvements from phikon_accuracy_optimizations.md applied to the dual/
+  cascade pipeline (dual/model.py, dual/config.py, dual/dataset.py).
+
+  1. Thick LoRA in dual/model.py
+     _inject_lora() now wraps Q, K, V, out-proj, fc1, fc2 in all 24 encoder layers.
+     Previously only Q, V, fc1, fc2 were wrapped (K and out-proj were missing).
+     Trainable LoRA params: ~5.5M → ~7.1M. Print label updated from
+     "LoRA (Q,V,fc1,fc2 × 24 layers)" to "LoRA (Q,K,V,out-proj,fc1,fc2 × 24 layers)".
+     dual/config.py comment updated to match.
+
+  2. Dynamic Gaussian radius in dual/dataset.py (CornerNet formula)
+     gaussian_radius(box_w, box_h, min_overlap=0.7) function added — same CornerNet
+     3-case formula as root dataset.py. radius = max(1, int(min(r1, r2, r3))).
+     _render_gaussian() signature changed from (heatmap, gx, gy, sigma: float) to
+     (heatmap, gx, gy, radius: int), with sigma = radius / 3.0 computed internally.
+     _make_targets() now calls gaussian_radius(w/DOWNSAMPLE, h/DOWNSAMPLE) per box.
+     Config: dual/config.py SIGMA=1.0 removed → MIN_GAUSSIAN_OVERLAP=0.7 added.
+     dual/dataset.py import updated (SIGMA → MIN_GAUSSIAN_OVERLAP).
+
+  3. Copy-paste augmentation in dual/dataset.py
+     _extract_crop() module-level helper added (4px margin, crop-local center offset).
+     CascadeDataset.__init__ builds self.pos_samples = [(path, boxes), ...] index.
+     CascadeDataset._copy_paste() method added — pastes 1-3 bacteria crops from
+     random positive patches onto the current image; 50% probability (COPY_PASTE_PROB).
+     __getitem__: calls self._copy_paste(img, boxes) for negative training patches
+     (boxes empty) before the albumentations augmentation pipeline.
+     Config: dual/config.py COPY_PASTE_PROB=0.5 added.
+
+  Previous best result (dual cascade, slide-level split): mAP@NWD=0.3692 (+tta)
+  Requires fresh training (target generation changed):
+    python -m dual.train    (do NOT use --resume)
+
+  Files modified:
+  - dual/config.py    : SIGMA removed; MIN_GAUSSIAN_OVERLAP=0.7, COPY_PASTE_PROB=0.5 added;
+                        LoRA comment updated to Q,K,V,out-proj,fc1,fc2
+  - dual/model.py     : _inject_lora() adds K + out-proj; print label updated
+  - dual/dataset.py   : gaussian_radius() added; _render_gaussian() takes radius;
+                        _extract_crop() added; pos_samples index; _copy_paste() method;
+                        copy-paste wired into __getitem__ for neg training patches
+
+--------------------------------------------------------------------------------
+
+[CHECKPOINT-28] 2026-06-16 | HIGH-RESOLUTION FINE-TUNING PHASE (448×448)
+
+  Goal: fine-tune the 0.4648 mAP root checkpoint at 448×448 resolution so the
+  model sees 4× more pixels per bacterium, improving localisation precision.
+  Runtime position-embedding interpolation (interpolate_pos_encoding=True) used
+  during training; optional stretch_embeddings.py bakes 28×28 positions for
+  inference speed.
+
+  Architecture changes (model.py):
+  - LateralFPN.__init__ accepts heatmap_size: int parameter; n_ups computed
+    dynamically as round(log2(heatmap_size / backbone_grid)) — same 2 upsamples
+    whether input is 224px (14→28→56) or 448px (28→56→112).
+  - HpyloriDetector.__init__ accepts image_size: int and heatmap_size: int.
+    self._interp_pos = True when image_size != cfg.image_size (224px default).
+    self.backbone_grid = image_size // vit_patch_size (=28 for 448px).
+    Neck, deconv ups, and detection heads are fully weight-compatible between
+    224px and 448px models — warm-start loads root best.safetensors with strict=True.
+  - forward() passes interpolate_pos_encoding=self._interp_pos to backbone.
+
+  New package — finetune_448/:
+  - finetune_448/__init__.py       : empty (package marker)
+  - finetune_448/config.py         : PATCH_SIZE=448, STRIDE=358, IMAGE_SIZE=448,
+                                     HEATMAP_SIZE=112, DOWNSAMPLE=4, NWD_C=46,
+                                     BATCH=4, GRAD_ACCUM=4, EPOCHS=25, LR=1e-5,
+                                     EARLY_STOP_PATIENCE=7, LORA_RANK=16, LORA_THICK=True
+  - finetune_448/patch_extractor.py: Extracts 448×448 patches using same white_balance/
+                                     parse_yolo/is_tissue as root; outputs
+                                     data/patches_448/ and data/test_patches_448/
+  - finetune_448/dataset.py        : HPyloriDataset448 — same CenterNet targets as root
+                                     but uses HEATMAP_SIZE=112, DOWNSAMPLE=4, PATCH_SIZE=448;
+                                     CoarseDropout scaled to 24–48px holes; slide-level split;
+                                     copy-paste augmentation; WeightedRandomSampler
+  - finetune_448/train.py          : Static LR=1e-5 (no cosine annealing), bf16 autocast,
+                                     GRAD_ACCUM=4, EPOCHS=25, EARLY_STOP_PATIENCE=7;
+                                     warm-start from checkpoints/best.safetensors;
+                                     saves to checkpoints_448/; custom _finetune_loss
+                                     uses NWD_C=46 (2× root value of 23)
+  - finetune_448/evaluate.py       : Same mAP@NWD(0.50:0.70) + mAP@IoU=0.10 metrics
+                                     but with NWD_C=46; loads checkpoints_448/best.safetensors;
+                                     --tta flag supported
+
+  Pending (not blocking training):
+  - stretch_embeddings.py          : Offline utility to bake 14×14→28×28 pos-emb into
+                                     checkpoints_448/best.safetensors for inference speed
+
+  How to run:
+    1. python -m finetune_448.patch_extractor   (extract 448px patches, ~30–60 min)
+    2. python -m finetune_448.train              (warm-start training, 25 epochs)
+    3. python -m finetune_448.evaluate --tta     (evaluate on 448px test patches)
+
+  Root training result (basis for warm start): mAP@NWD=0.4648 at 224px
+
+  Files modified:
+  - model.py                        : LateralFPN heatmap_size param; HpyloriDetector
+                                      image_size + heatmap_size params; backbone_grid;
+                                      interpolate_pos_encoding at runtime
+  Files created:
+  - finetune_448/__init__.py
+  - finetune_448/config.py
+  - finetune_448/patch_extractor.py
+  - finetune_448/dataset.py
+  - finetune_448/train.py
+  - finetune_448/evaluate.py
+
+--------------------------------------------------------------------------------
+
+[CHECKPOINT-29] 2026-06-16 | RESNET CASCADE CLASSIFIER IMPROVEMENTS
+
+  Rebuilt the ResNet-18 post-filter with 5 improvements from
+  resnet_classifier_optimizations.md. One of the 5 (hard negative mining) was
+  already implemented; the rest are new.
+
+  1. CIFAR stem (classifier.py)
+     Replaced 7×7 conv stride-2 + 3×3 MaxPool with 3×3 conv stride-1 + nn.Identity.
+     Standard stem halved spatial dims twice before any residual layer, crushing
+     spatial structure in 48×48 crops. New stem keeps the full resolution through
+     the first residual stack.
+
+  2. Scale-aware proportional crop (classifier.py — extract_crop)
+     Fixed 64×64 window replaced with: window = PAD_FACTOR(2.0) × max(box_w, box_h),
+     centred on (cx, cy), zero-padded at edges, resized to CLF_IMG_SIZE(48×48) with
+     cv2 bilinear. Predicted box dims (w, h) now passed from classify_crops and
+     collect_crops. Scale injection (concat to FC) omitted — the visual features
+     already implicitly encode object-to-context ratio after proportional crop.
+     CLF_IMG_SIZE=48 and PAD_FACTOR=2.0 added as config constants.
+
+  3. H&E augmentation (train_classifier.py — _clf_train_transform)
+     Previously: zero augmentation (ToTensor + Normalize only).
+     Now: RandomHorizontalFlip, RandomVerticalFlip, RandomRotation(180),
+     ColorJitter(brightness=0.4, contrast=0.4, saturation=0.5, hue=0.1),
+     RandomErasing(p=0.3, scale=(0.02, 0.06)). Applied during training only;
+     inference path (_clf_transform) unchanged.
+
+  4. Regularization (train_classifier.py + classifier.py)
+     Dropout(0.5) added before the FC head in HpyloriClassifier.
+     Label smoothing (ε=0.1): targets 1.0→0.9, 0.0→0.1 via smooth_bce().
+     Weight decay already at 1e-2 — unchanged.
+
+  5. Val split + threshold sweep (train_classifier.py)
+     Stratified 85/15 train/val split (_stratified_split, seed=42).
+     Checkpoint now saves on best val loss (not train loss).
+     After training: threshold sweep printed over [0.25 … 0.70] with
+     precision, recall, F1 on val set. Best threshold printed for manual
+     update of CLF_THRESH in classifier.py.
+     tqdm removed; LOG_INTERVAL=20 batch print used instead.
+
+  Hard negative mining: ALREADY IMPLEMENTED in previous version — collect_crops
+  already used only FP detector crops as class-0, not random background patches.
+
+  Run:
+    python train_classifier.py              (retrain against current best detector)
+    python evaluate.py --cascade --tta      (test cascade impact)
+
+  Files modified:
+  - classifier.py        : CIFAR stem, Dropout head, CLF_IMG_SIZE/PAD_FACTOR,
+                           proportional extract_crop, box dims in classify_crops
+  - train_classifier.py  : H&E augmentation, val split, smooth_bce, best val
+                           checkpoint, threshold sweep, tqdm removed
+
+--------------------------------------------------------------------------------
+
+[CHECKPOINT-30] 2026-06-16 | CASCADE CLASSIFIER — ACTION PLAN (scale injection, tighter crop)
+
+  Motivation: After CHECKPOINT-29 training (20 epochs, CLF_THRESH=0.40, F1=0.739),
+  the loss plateau analysis suggested three root causes: excessive crop padding
+  (88% empty space), no object-size signal in the feature vector, and over-
+  regularisation (Dropout 0.5 + label smoothing) preventing discrimination.
+
+  Changes applied to classifier.py:
+  1. PAD_FACTOR 2.0 → 1.5
+     Tighter crop window: bacterium fills ~44% of the 48×48 frame (was ~25%).
+     Reduces background noise while keeping a 50% context margin.
+
+  2. Scale injection
+     backbone.fc replaced with nn.Identity() (512-d pool output exposed).
+     scale_proj = nn.Sequential(nn.Linear(1, 16), nn.ReLU()).
+     L = max(box_w, box_h) / SCALE_REF (SCALE_REF=224.0) passed from both
+     classify_crops and collect_crops.
+     head = nn.Sequential(nn.Dropout(0.2), nn.Linear(528, 1)) — concatenates
+     512-d visual features + 16-d scale embedding.
+     forward(x, scale) now takes two arguments.
+
+  3. Regularisation dialled back
+     Dropout 0.5 → 0.2.
+     Label smoothing completely removed; loss is plain F.binary_cross_entropy
+     with hard 0/1 targets.
+
+  Changes applied to train_classifier.py:
+  - CropDataset returns (img, scale_tensor, label) 3-tuple.
+  - collect_crops returns (crops, scales, labels); scales stored in npz cache.
+  - _threshold_sweep passes scales to model.
+  - CLF_EPOCHS raised 20 → 50.
+  - --resume flag: loads clf_crops.npz + clf_last.safetensors, skips collection.
+  - Saves clf_last.safetensors + clf_resume.pt every epoch (resume at any point).
+
+  Training result (fresh 50-epoch run, ~227 K crops from 90 K training patches):
+    Crops — pos: 117,928   neg: 109,521   total: 227,449
+    Best val loss: 0.5453 (epoch 50)
+
+  Val threshold sweep (best checkpoint):
+    t=0.35  prec=0.684  rec=0.820  F1=0.746  ← best
+    t=0.40  prec=0.714  rec=0.769  F1=0.740
+    t=0.50  prec=0.769  rec=0.657  F1=0.709
+  CLF_THRESH updated to 0.35 in classifier.py.
+
+  Cascade evaluation on test set (python evaluate.py --cascade --tta):
+    CLF_THRESH=0.50 (wrong):  mAP@NWD=0.3391  mAP@IoU=0.3433
+    CLF_THRESH=0.35 (correct): mAP@NWD=0.3906  mAP@IoU=0.3932
+
+  Comparison:
+    Detector alone (+tta): mAP@NWD=0.4111
+    Cascade @ 0.35 (+tta): mAP@NWD=0.3906   (−0.0205)
+
+  Finding: cascade is net-negative at all tested thresholds.
+    AP@NWD=0.50 with cascade: 0.4110 ≈ 0.4111 (near draw at loose threshold).
+    Damage accumulates at NWD=0.60–0.70: the classifier drops well-localised TPs
+    that contribute disproportionately to strict-NWD AP, while FP suppression gains
+    are insufficient to compensate. The detector's precision is already high enough
+    that there are few "easy FPs" for the classifier to remove.
+
+  Current best result: detector alone at 0.4111 mAP@NWD (+tta).
+
+  Files modified:
+  - classifier.py        : PAD_FACTOR 2.0→1.5; scale_proj; head Dropout 0.2;
+                           forward(x, scale); CLF_THRESH 0.5→0.35
+  - train_classifier.py  : CropDataset 3-tuple; scales in cache; label smoothing
+                           removed; CLF_EPOCHS=50; --resume flag; clf_last/resume
+
+--------------------------------------------------------------------------------
+
+[CHECKPOINT-31] 2026-06-17 | WSI EVALUATION SUITE + ADAPTIVE-BN TEST
+
+  WSI evaluation results (sliding-window, global NMS, YOLO GT in pixel coords):
+
+  Model                            | mAP@NWD (WSI) | mAP@IoU=0.10 (WSI)
+  224px native (+tta)              |    0.2114      |   —
+  224px zero-train 448px (+tta)    |    0.2134      |   —
+  224px + cascade (+tta)           |    0.2222      |   —
+  448px fine-tuned (+tta)          |    0.3553      |   —
+
+  Key findings:
+  1. Patch metric (0.4111) vs WSI metric (0.2114) gap exposes data-selection bias:
+     patch extractor only keeps bacteria-containing windows from test slides,
+     never tests on tissue-only patches where FPs occur.
+  2. 448px fine-tuned model is the clear deployment winner (0.3553 vs 0.2114).
+  3. Zero-train 448px trick (+0.002) is negligible because LoRA Q/K/V adapters
+     are calibrated to 224px position embeddings; at 448px the interpolated
+     embeddings change spatial relationships the adapters were tuned for.
+  4. Cascade filter at WSI level: 0.2222 mAP — better than native but far worse
+     than 448px; test on full slides exposes more FPs that cascade can't suppress.
+
+  Files created:
+  - wsi_evaluate.py          : WSI evaluator for 224px model; --cascade, --patch448,
+                               --adaptive-bn flags; sliding window detect_slide()
+  - finetune_448/wsi_evaluate.py : WSI evaluator for 448px model; NWD_C_EVAL=46
+
+  File modified:
+  - wsi_evaluate.py          : Added --adaptive-bn flag (model.neck.train() at
+                               inference to use per-batch BN stats from slide patches
+                               rather than stale training running stats).
+                               Run: python wsi_evaluate.py --adaptive-bn --tta
+
+  Hypothesis to test (PENDING):
+    BN running stats computed from bacteria-heavy training patches may not
+    generalise to WSI feature distributions. Adaptive BN forces the neck to
+    recompute mean/var per batch of slide patches, equivalent to a domain
+    adaptation without retraining. If WSI mAP improves significantly, proceed
+    with GroupNorm(32) retraining. If not, scale/context is the bottleneck.
+
+  Multi-scale inference experiment (wsi_evaluate.py --multiscale / --scale):
+    Scale 0.8× (280px crops → bacteria look smaller): mAP@NWD = 0.2135  (+0.002)
+    Scale 1.0× (224px baseline):                       mAP@NWD = 0.2114  (baseline)
+    Scale 1.2× (186px crops → bacteria look larger):   mAP@NWD = 0.1930  (−0.018)
+    Combined 0.8+1.0+1.2:                              mAP@NWD = 0.2268  (+0.015)
+
+  Conclusion: NO magnification mismatch. Scale 1.2× hurts; scale 0.8× is flat.
+  The combined gain (+0.015) is a patch-boundary coverage effect: each crop size
+  sees bacteria at different positions relative to the window edge, and the union
+  catches TPs that any single grid misses. The fix is denser overlap (50% instead
+  of 20%), not multi-scale inference. Multi-scale at 3× inference cost achieves
+  less than the 448px fine-tuned model achieves at 1× cost (0.2268 vs 0.3553).
+
+  Dense overlap experiment (--dense, stride 179→112px, 50% overlap):
+    mAP@NWD = 0.2067  (−0.005 vs baseline 0.2114)
+    Dense stride is WORSE. More patches = more tissue-only evaluations = more FPs.
+    The model has already reached its TP coverage ceiling at 20% overlap. The
+    problem is FP rate on tissue, not missed bacteria.
+
+  Root cause confirmed: the 224px model was trained only on bacteria-containing
+  patches, never on tissue-only patches from positive slides. It never learned to
+  reject tissue. More inference (denser grid, multi-scale) adds more tissue
+  evaluations and more FPs. Only the 448px fine-tune (0.3553) sidesteps this by
+  including more tissue context per patch, suppressing FPs implicitly.
+
+  Files modified (wsi_evaluate.py):
+    --adaptive-bn    : model.neck.train() for per-batch BN stats (pending test)
+    --multiscale     : 3-scale sliding window (0.8×, 1.0×, 1.2×) merged via NMS
+    --scale FLOAT    : single-scale isolation, e.g. --scale 0.8
+    --dense          : 50% overlap stride (112px for 224px patches)
+
+  ROI-to-Micro 3-stage pipeline (roi_wsi_evaluate.py):
+    Stage 1  Glass Drop      — Otsu threshold on HSV saturation channel
+    Stage 2  Macro ROI Scout — ResNet-18 at 10x-equivalent (896×896 → 224×224)
+    Stage 3  Micro Sniper    — existing Phikon-v2 CenterNet (best.safetensors)
+
+    Stage 1 result [Stage1+Stage3 +tta]: mAP@NWD = 0.2114 — identical to baseline.
+    Stage 1 skipped 0% of patches on all 75 test slides. The slides are 1920×1080
+    dense tissue photos with no glass background; Otsu finds no saturation boundary
+    to threshold. Stage 1 glass-drop is a no-op on this dataset.
+
+    FP severity confirmed: total 4950 patches run across 75 slides (66 per slide).
+    Pred/GT ratio per slide ranges from 10× to 30× (e.g. GT=2, pred=54).
+    Stage 2 (ROI Scout) is the only meaningful filter. It classifies 6 macro crops
+    (896×896) per slide and gates the 66 micro patches.
+
+    Files created:
+      roi_pipeline/__init__.py
+      roi_pipeline/config.py      — MACRO_CROP=896, MACRO_STRIDE=716, ROI_THRESH=0.40
+      roi_pipeline/scout.py       — tissue_mask(), ROIScout, build_roi_mask()
+      roi_pipeline/train_scout.py — training pipeline for Stage 2 ResNet-18
+      roi_wsi_evaluate.py         — 3-stage evaluation (--scout enables Stage 2)
+
+    Stage 2 training (ATTEMPTED — FAILED, root cause identified):
+
+    Run v1 (negative = external negative slides):
+      Train: 10449  Val: 1845  (pos=8205  neg=2244) — 3.7:1 imbalance
+      Best val loss=0.3521 at epoch 4; val acc oscillated 0.26–0.86; catastrophic
+      overfitting from epoch 5 onward (train acc=1.000, val loss→4.15).
+
+    Run v2 (negative = bacteria-free regions of positive slides = "stroma"):
+      Train: 11656  Val: 2058  (pos=5762  neg=5894) — balanced
+      Val acc stuck at 0.50 every epoch. Early stop at epoch 12.
+      Best val loss=0.7703.
+
+    Root cause: Stage 2 is not learnable with this dataset.
+      - Test slides are 1920×1080 close-up gastric biopsy photos.
+      - Stage 1 confirmed 0% glass — entire image is already tissue.
+      - Gastric biopsies are predominantly mucosal throughout.
+      - "Bacteria-free" regions in positive slides are still mucosa (not stroma).
+      - At 896→224px effective resolution, inflamed mucosa with bacteria and
+        inflamed mucosa without bacteria are visually indistinguishable.
+      - FPs come from within-mucosa structures (lymphocytes, vessel lumina,
+        goblet cells) co-located with bacteria — no macro region to filter.
+
+    The ROI-to-Micro pipeline is architecturally correct for gigapixel WSI
+    (where stroma, muscle, glass occupy large distinct macro regions) but does
+    not apply to this dataset of pre-cropped 1920×1080 tissue photographs.
+
+    Current best WSI model: 448px fine-tuned → mAP@NWD=0.3553
+
+--------------------------------------------------------------------------------
+
+[CHECKPOINT-32] 2026-06-17 | PATCH-AND-STITCH VISUALIZATION PIPELINE
+
+  Files created:
+  - visualize_wsi.py          : Patch-and-stitch visualization for test slides.
+                                Loads pre-extracted patches from test_patches_full/,
+                                runs detector in batches, converts local→global coords,
+                                applies global IoU-NMS, matches predictions to GT
+                                (greedy IoU ≥ 0.10), draws color-coded boxes on the
+                                original slide image, saves to visualizations/.
+                                Box colors: Green=GT, Blue=TP, Red=FP, Yellow=FN.
+                                Flags: --slide STEM | --all, --tta, --ckpt PATH
+
+  Files modified:
+  - config.py                 : Added TEST_PATCHES_FULL_DIR = data/test_patches_full
+  - patch_extractor.py        : Added --extract-test-all flag → extract_test_all()
+                                Extracts ALL tissue patches (not just bacteria-containing)
+                                from test slides with YOLO labels → Pascal .txt.
+                                Saves to data/test_patches_full/images/ + /pascal/.
+                                Prerequisite for visualize_wsi.py.
+
+  Workflow:
+    1. python patch_extractor.py --extract-test-all
+    2. python visualize_wsi.py --all [--tta] [--ckpt PATH]
+
+  Results (224px fine-tuned, best.safetensors, epoch-2 hard-neg model):
+    mAP@NWD(0.50:0.70) +tta [patch-and-stitch] = 0.2335
+    mAP@IoU=0.10       +tta [patch-and-stitch] = 0.2367
+
+--------------------------------------------------------------------------------
+
+[CHECKPOINT-33] 2026-06-17 | 448px PATCH-AND-STITCH VISUALIZATION + EVALUATION
+
+  Files modified:
+  - visualize_wsi.py          : Added --patch448 flag and RunCfg dataclass.
+                                All resolution-dependent params (patch_size, downsample,
+                                batch, nwd_c, image_size, heatmap_size, ckpt_path,
+                                patches_dir, viz_dir) now flow through RunCfg.
+                                448px cfg: patch_size=448, NWD_C=46, batch=4,
+                                ckpt=checkpoints_448/best.safetensors,
+                                patches=data/test_patches_448/ (already extracted),
+                                output=visualizations_448/.
+
+  Workflow (448px):
+    python visualize_wsi.py --all --patch448 [--tta]
+
+  Workflow (224px):
+    python visualize_wsi.py --all [--tta]
+
+--------------------------------------------------------------------------------
+
+[CHECKPOINT-34] 2026-06-17 | FCOS HEAD IMPLEMENTATION (448px)
+
+  Files created:
+  - finetune_448/fcos_heads.py   : FCOSHeads (cls_tower + reg_tower, each 2×Conv3×3+GN32+ReLU;
+                                    cls_logits + reg_pred + centerness terminal convs).
+                                    HpyloriDetectorFCOS: same Phikon-v2 backbone + LateralFPN
+                                    as HpyloriDetector(image_size=448) but with FCOSHeads.
+                                    load_centernet_backbone() warm-starts from CenterNet ckpt
+                                    via strict=False (head keys ignored).
+  - finetune_448/fcos_loss.py    : focal_loss (dense, normalized by n_pos) + giou_loss
+                                    (shared-center GIoU in grid units, positives only) +
+                                    centerness_loss (BCE at positives only).
+                                    total_fcos_loss() → (total, {cls, reg, ctr}).
+                                    lambda_reg=2.0, lambda_ctr=1.0.
+  - finetune_448/fcos_dataset.py : FCOSDataset448 — identical augmentation + split logic to
+                                    HPyloriDataset448. Produces FCOS targets via
+                                    _make_fcos_targets(boxes, grid_size=112, stride=4,
+                                    radius=1.5): center-sampling marks only cells within
+                                    1.5 grid cells of box center as positives. Returns
+                                    (img_t, cls_mask, reg_tgt, ctr_tgt, pos_mask, raw_boxes).
+                                    fcos_collate() handles variable-length raw_boxes list.
+  - finetune_448/train_fcos.py   : Training loop — HpyloriDetectorFCOS, warm-start from
+                                    checkpoints_448/best.safetensors, saves to
+                                    checkpoints_fcos/best.safetensors. bf16, GRAD_ACCUM=4.
+                                    Val metric: mAP@NWD(0.50:0.70, NWD_C=46) from FCOS decode
+                                    (final_score = sigmoid(cls)×sigmoid(ctr)).
+                                    Early stopping patience=7.
+  - finetune_448/wsi_evaluate_fcos.py : WSI sliding-window eval with FCOS decode.
+                                    TTA: h-flip swaps l↔r (reg channels 0↔2);
+                                         v-flip swaps t↔b (reg channels 1↔3).
+                                    Global IoU-NMS at 0.5. Prints mAP@NWD + mAP@IoU=0.10.
+
+  Architecture details:
+    Input: 448×448 → backbone (Phikon-v2 ViT-L/16) → grid 28×28
+    FPN (LateralFPN): 28×28 → upsample×2 → 56×56 → upsample×2 → 112×112
+    FCOSHeads: 2-tower Conv → (cls_logits[1], reg_pred[4 with exp()], centerness[1])
+    Feature map: 112×112, stride=4, avg bacterium ~11.5×11.5 grid cells
+    Center-sampling radius: 1.5 grid cells (avoids noisy peripheral cells)
+    NWD_C: 46 (2× the 224px value of 23, calibrated to ~46px avg box at 448px)
+
+  Run training:
+    python -m finetune_448.train_fcos           # warm-start from checkpoints_448/best.safetensors
+    python -m finetune_448.train_fcos --resume  # resume from checkpoints_fcos/resume.pt
+
+  Run WSI eval after training:
+    python -m finetune_448.wsi_evaluate_fcos
+    python -m finetune_448.wsi_evaluate_fcos --tta
+
+--------------------------------------------------------------------------------
+
+[CHECKPOINT-35] 2026-06-17 | FCOS PHASE 1 SANDBOX (224px)
+
+  Based on "Engineering Strategy: FCOS Implementation Roadmap" which recommends
+  verifying FCOS math at 224px (batch=16, fast iterations) before the 448px
+  clinical run. At 224px a bacterium occupies ~5.7×5.7 grid cells on the 56×56
+  FPN map; center-sampling (radius=1.5) leaves ~9 positive pixels per box.
+
+  Files modified:
+  - finetune_448/fcos_heads.py   : HpyloriDetectorFCOS now accepts image_size
+                                    and heatmap_size constructor params.
+                                    Default still 448px; pass image_size=224,
+                                    heatmap_size=56 for the sandbox.
+                                    backbone_grid = image_size // vit_patch_size
+                                    (14 at 224px, 28 at 448px).
+
+  Files created:
+  - train_fcos_224.py            : Self-contained Phase 1 sandbox. Uses root
+                                    data/patches/ (109,694 patches), 56×56 grid,
+                                    batch=16, GRAD_ACCUM=1, EPOCHS=10,
+                                    LR=1e-4 (higher for fast convergence signal).
+                                    FCOSDataset224 inline class — imports
+                                    _make_fcos_targets(grid_size=56) and
+                                    fcos_collate from finetune_448/fcos_dataset.py.
+                                    Saves to checkpoints_fcos_224/.
+
+  Exit condition (before graduating to 448px):
+    - L_focal drops toward <0.5 without NaN
+    - L_reg does not diverge
+    - L_ctr tracks down alongside L_cls
+
+  Two-phase training workflow:
+    Phase 1 (sandbox):  python train_fcos_224.py
+    Phase 2 (clinical): python -m finetune_448.train_fcos
+
+--------------------------------------------------------------------------------
+
+[CHECKPOINT-36] 2026-06-17 | COMPLETED RUNS + FCOS SANDBOX RESULTS
+
+  224px CenterNet hard-negative fine-tuning — COMPLETED (finetune.log)
+    Checkpoint: checkpoints/best.safetensors
+    Best val mAP@NWD (patch): 0.5011  (early-stopped at epoch 22/100, patience=20)
+    Note: best was reached early (~epoch 2-3); subsequent epochs saw plateau then
+    slow decline. The fine-tuned checkpoint is the warm-start for 224px FCOS sandbox.
+
+  448px FCOS training — KILLED at epoch 7 (train_448.log, PID 1055882)
+    Best epoch: 6  mAP@NWD=0.2531  (saved in checkpoints_fcos/best.safetensors)
+    Resume: python -m finetune_448.train_fcos --resume
+
+  224px FCOS sandbox — RUNNING (train_fcos_224.py)
+    Epoch 4/10 results:
+      train loss=1.7716  val loss=1.6274  mAP@NWD=0.2616  patience=0/5
+      train  cls=0.5721  reg=0.2844  ctr=0.6306
+      val    cls=1.1314  reg=0.1297  ctr=0.2365
+    Phase 1 exit conditions MET:
+      ✓ L_focal decreasing, no NaN
+      ✓ L_reg not diverging (val_reg=0.1297 — lower than train due to copy-paste
+        augmentation making training harder; val patches are cleaner)
+      ✓ L_ctr finite and tracking
+      ✓ mAP@NWD=0.2616 > 0 confirms decode pipeline works
+
+--------------------------------------------------------------------------------
+
+[CHECKPOINT-37] 2026-06-18 | PATCH-AND-STITCH RESULT — NEW BEST (448px CenterNet)
+
+  Command:
+    python visualize_wsi.py --all --patch448 --tta
+
+  Results — 448px CenterNet, patch-and-stitch, TTA:
+    AP@NWD=0.50 : 0.3867
+    AP@NWD=0.55 : 0.3791
+    AP@NWD=0.60 : 0.3618
+    AP@NWD=0.65 : 0.3478
+    AP@NWD=0.70 : 0.3330
+    mAP@NWD(0.50:0.70) [patch-and-stitch +tta] = 0.3617   ← NEW BEST
+    mAP@IoU=0.10        [patch-and-stitch +tta] = 0.3240
+
+  Beats previous best (sliding-window, 0.3553) by +0.006 mAP@NWD.
+  Pre-extracted tissue-filtered patches eliminate blank-slide windows
+  that generate spurious FPs in the sliding-window path.
+
+  Full results table (all pipelines):
+    224px native (+tta)                              0.2114
+    224px zero-train 448px (+tta)                    0.2134
+    224px + cascade (+tta)                           0.2222
+    224px multi-scale (0.8+1.0+1.2×)                0.2268
+    224px hard-neg fine-tuned, patch-and-stitch+tta  0.2335
+    448px CenterNet, sliding-window (+tta)           0.3553
+    448px CenterNet, patch-and-stitch (+tta)         0.3617  ← BEST
+
+[CHECKPOINT-38] 2026-06-18 | GFL (Generalised Focal Loss) architecture
+  Architecture: HpyloriDetectorGFL — same backbone+LoRA+LateralFPN as CenterNet,
+  but SizeHead replaced by GFLSizeHead ([B, 2*reg_max, H, W] raw logits).
+  Decodes size via softmax expected value; uncertainty = bin variance.
+
+  Files created:
+  - finetune_448/gfl_heads.py       : GFLSizeHead + HpyloriDetectorGFL
+                                      load_centernet_backbone() shape-matches keys;
+                                      backbone+neck+det_head+off_head load from
+                                      CenterNet ckpt, size_head freshly initialised.
+  - finetune_448/gfl_loss.py        : _dfl_1d, dfl_loss, total_gfl_loss
+                                      DFL math: soft bin labels via floor/ceil of
+                                      continuous size target in grid units.
+  - finetune_448/train_gfl.py       : Training loop — warm-starts from
+                                      checkpoints_448/best.safetensors, saves to
+                                      checkpoints_gfl/, bf16, GRAD_ACCUM=4.
+  - finetune_448/wsi_evaluate_gfl.py: WSI eval with uncertainty suppression;
+                                      TTA averages heatmaps only (size from orig pass);
+                                      --unc_thresh flag to tune on validation set.
+
+  Files modified:
+  - finetune_448/config.py          : Added GFL_CHECKPOINT_DIR, LAMBDA_DFL=2.0,
+                                      GFL_REG_MAX=16, GFL_UNCERTAINTY_THRESH=2.5.
+
+  Key config:
+    GFL_REG_MAX=16        bins 0..15 grid units = 0..60px at stride 4
+    GFL_UNCERTAINTY_THRESH=2.5   drop boxes where avg bin-variance >= 2.5
+    LAMBDA_DFL=2.0        same weight as LAMBDA_NWD
+
+  Curriculum NOT implemented in this checkpoint — see CHECKPOINT-39.
+
+  To run GFL training (no curriculum):
+    python -m finetune_448.train_gfl
+    python -m finetune_448.train_gfl --resume
+
+  To evaluate after training:
+    python -m finetune_448.wsi_evaluate_gfl --tta
+
+[CHECKPOINT-39] 2026-06-18 | GFL Curriculum Learning — Phase 1 + Phase 2 wiring
+  Two-phase progressive resizing curriculum per the Engineering Strategy doc.
+
+  Phase 1 — 224px semantic pre-training (train_gfl_224.py):
+    - Dataset : data/patches/ (109,694 patches — ~5× the 448px set)
+    - Model   : HpyloriDetectorGFL at 224px (backbone_grid=14, heatmap=56×56)
+    - Warm-start: checkpoints/best.safetensors (224px CenterNet)
+                  backbone+LoRA+neck+det_head+off_head load; size_head fresh
+    - Saves to: checkpoints_gfl_224/best.safetensors
+    - Hyperparams: batch=16, GRAD_ACCUM=1, LR=1e-4, EPOCHS=15
+    - Exit condition: L_dfl converging, mAP@NWD(C=23) > 0.25
+
+  Phase 2 — 448px geometric refinement (finetune_448/train_gfl.py):
+    - Now checks checkpoints_gfl_224/best.safetensors FIRST
+    - ALL weights transfer (reg_max=16 same at both resolutions — no fresh-init)
+    - Fallback to CenterNet checkpoint if Phase 1 not found (size_head fresh init)
+    - Saves to: checkpoints_gfl/best.safetensors
+
+  Key insight: using reg_max=16 at both resolutions makes GFLSizeHead weights
+  fully compatible across phases — no shape mismatch, complete warm-start.
+
+  Files modified:
+  - train_gfl_224.py            : NEW — Phase 1 training script (root level)
+  - finetune_448/train_gfl.py   : Phase 2 now loads Phase 1 checkpoint first
+  - finetune_448/config.py      : Added GFL_CHECKPOINT_224_DIR
+
+  Two-phase run order:
+    python train_gfl_224.py                  # Phase 1 (~15 epochs, 109K patches)
+    python -m finetune_448.train_gfl         # Phase 2 (~40 epochs, auto-loads Phase 1)
+
+[CHECKPOINT-40] 2026-06-18 | CenterNet++ — full pipeline from scratch in Centernet++/
+  Three-heatmap architecture: Center + TopLeft + BottomRight Gaussians.
+  Corner verification at inference crushes stromal FPs without a separate classifier.
+
+  Files created (all in Centernet++/):
+  - _cpp_import.py     : Registers Centernet++ dir as Python package '_cpp'
+                         (directory name contains + which is invalid for -m)
+  - config.py          : All hyperparameters for both phases
+  - model.py           : HpyloriDetectorCPP — 5 heads (center/tl/br/size/offset)
+                         load_centernet_ckpt() maps det_head.* → center_head.*
+                         load_phase1_ckpt() for full Phase1→Phase2 warm-start
+  - dataset.py         : CPPDataset — generates center_hm + tl_hm + br_hm targets
+                         TL at (x1/stride, y1/stride), BR at (x2/stride, y2/stride)
+                         Same slide-level split + copy-paste augmentation as parent
+  - loss.py            : L = L_center + 0.5·L_tl + 0.5·L_br + 2.0·L_nwd + 1.0·L_off
+  - evaluate.py        : decode_cpp_single() — corner verification via _max_in_radius()
+                         final_score = (c + tl + br) / 3.0; drop if < VERIFIED_THRESH
+  - train_224.py       : Phase 1 — 224px, 100 epochs, batch=16, LR=1e-4
+  - train_448.py       : Phase 2 — 448px, 50 epochs, batch=4+accum, LR=1e-5
+                         Warm-start: Phase1 CPP → CenterNet448 → cold
+  - wsi_evaluate.py    : WSI eval — TTA averages all 3 heatmaps independently
+  - visualize.py       : 2×3 grid (slide) or 4-panel (patch) visualizations
+
+  Phase 1 result:
+    Best val mAP@NWD (224px, NWD_C=23): 0.4577
+    Early stopped at epoch 10/100 (patience=7)
+    Checkpoint: Centernet++/checkpoints_224/best.safetensors
+
+  Key math verified:
+  - Gaussian peaks: center=(28,28), TL=(26,26), BR=(30,30) for 20×18px box at 224px
+  - Corner decode: score=(c+tl+br)/3 = (0.8+0.7+0.75)/3 = 0.750 ✓
+
+  Run order:
+    cd /home/p240236cs/Abhinav/plipv3
+    python "Centernet++/train_224.py"         # Phase 1 (100 epochs)
+    python "Centernet++/train_448.py"         # Phase 2 (50 epochs, auto-loads Phase1)
+    python "Centernet++/wsi_evaluate.py" --tta
+    python "Centernet++/visualize.py" --all --tta
+
+================================================================================
+HOW TO USE
+================================================================================
+- Each checkpoint number corresponds to a consistent, runnable state of the code.
+- To restore to CHECKPOINT-1: revert classifier.py, train_classifier.py, inference.py
+  to non-existent, and revert dataset.py + evaluate.py to their original forms.
+- To restore to CHECKPOINT-2: revert only the evaluate.py typo fix from CHECKPOINT-3.
+================================================================================
